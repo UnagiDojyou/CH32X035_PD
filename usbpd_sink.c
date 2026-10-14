@@ -8,7 +8,9 @@
 
 #include "usbpd_sink.h"
 #include <system.h>
+#if PD_CDC_LOG == 1
 #include <usb_cdc.h>
+#endif
 
 // Variables
 static pd_control_t PD_control = {
@@ -1180,6 +1182,7 @@ void PD_RX_analyze(void) {
   }
 }
 
+#if PD_CDC_LOG == 1
 // Serialize the application ISR producer with main code and USB callbacks.
 // The generic CDC library only masks USBFS unless these hooks are overridden.
 uint32_t CDC_enterCritical(void) {
@@ -1211,6 +1214,7 @@ static uint8_t PD_logPacket(uint8_t sop, const uint8_t* data, uint16_t length) {
   CDC_commitWrite(&tx);
   return 1;
 }
+#endif
 
 // ===================================================================================
 // USB PD Interrupt Service Routine
@@ -1222,7 +1226,9 @@ void USBPD_IRQHandler(void) {
   if(USBPD->STATUS & USBPD_IF_RX_ACT) {
     uint8_t status = (USBPD->STATUS & USBPD_BMC_AUX);
     uint16_t length = USBPD->BMC_BYTE_CNT;
+#if PD_CDC_LOG == 1
     PD_logPacket(status, PD_TR_buffer, length);
+#endif
     if(status == USBPD_BMC_AUX_SOP0) {
       if(length >= 6 && length <= sizeof(PD_TR_buffer)) {
         PD_RX_analyze();

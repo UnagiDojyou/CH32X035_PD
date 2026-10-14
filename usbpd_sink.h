@@ -53,6 +53,10 @@ extern "C" {
 // ===================================================================================
 // Parameters and Checks
 // ===================================================================================
+// 1: stream received PD packets to CDC2 (requires usb_cdc).
+// 0: standalone PD library with no USB CDC dependency.
+#define PD_CDC_LOG 1
+
 #if SYS_USE_VECTORS == 0
   #error Interrupt vector table must be enabled (SYS_USE_VECTORS in system.h)!
 #endif
