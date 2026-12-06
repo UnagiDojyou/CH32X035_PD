@@ -6,7 +6,7 @@
 // --------------------
 // PD_connect()                       Initialize USB-PD and connect, returns 0 if failed
 // PD_negotiate()                     Negotiate current settings, returns 0 if failed
-// PD_Loop()                          Main loop handler, returns 1 when PDOs are updated
+// PD_Loop()                          Main loop handler, returns a PD_LOOP_* status
 // PD_setVoltage(mV)                  Request specified voltage, returns 0 if failed
 // PD_setPPS(mV, mA)                  Request specified PPS voltage/current, returns 0 if failed
 // PD_setPDO(p, mV)                   Request specified PDO and voltage, returns 0 if failed
@@ -192,16 +192,25 @@ typedef struct {
 // ===================================================================================
 // Functions
 // ===================================================================================
+enum {
+  PD_LOOP_NONE = 0,
+  PD_LOOP_PDO_UPDATED = 1,
+  PD_LOOP_HARD_RESET = 2,
+};
+
 // Optional callback from PD_negotiate, in main context. Override to service USB.
 // Do not call PD negotiation functions from this callback.
 void     PD_wait_callback(void);
 uint8_t  PD_connect(void);                      // Initialize PD and connect
 uint8_t  PD_negotiate(void);                    // Negotiate current settings
-uint8_t  PD_Loop(void);                         // Main Loop function, handles Update and PPS Keep-Alive
+
+// Compare the result with PD_LOOP_PDO_UPDATED or PD_LOOP_HARD_RESET explicitly.
+// Hard Reset suspends PD until PD_connect() is called from main context.
+// PD_LOOP_HARD_RESET is returned on every call until then.
+uint8_t  PD_Loop(void);
+
 uint8_t  PD_setVoltage(uint16_t voltage);       // Set specified voltage (in millivolts)
-
 uint8_t  PD_setPPS(uint16_t voltage,uint16_t current); // Set specified voltage and current (in millivolts and milliampere)
-
 uint8_t  PD_setEPRMode(uint8_t enable);         // Enter or exit EPR Mode
 uint8_t  PD_getEPRCapable(void);                // Check if Source advertises EPR Mode capable
 PD_epr_mode_t PD_getEPRMode(void);              // Get current EPR Mode status

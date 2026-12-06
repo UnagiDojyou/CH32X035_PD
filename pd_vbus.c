@@ -55,15 +55,6 @@ static void CDC_delay(uint16_t milliseconds) {
   }
 }
 
-// Keep the bootloader command available when a PD operation fails.
-static void CDC_wait_commands(void) __attribute__((noreturn));
-static void CDC_wait_commands(void) {
-  while (1) {
-    CDC_poll_commands();
-    DLY_ms(1);
-  }
-}
-
 void print_PDO_list() {
   CDC_println("PDO List:");
   for (uint8_t i = 1; i <= PD_getPDONum(); i++) {
@@ -125,33 +116,18 @@ void print_PDO_list() {
   }
 }
 
-// ===================================================================================
-// Main Function
-// ===================================================================================
-int main(void) {
-  PIN_output(PIN_ONOFF);
-  PIN_low(PIN_ONOFF);
-  uint8_t count = 0;
-  CDC_init();
-  while (!PD_connect()) {
-    CDC_poll_commands();
-    count++;
-    if (count > 10) {
-      CDC_print(".");
-      count = 0;
-    }
-    CDC_delay(100);
-  }
+static uint8_t configure_source(void) {
   CDC_print("PD Version");
   CDC_printD(PD_getRevision());
   CDC_println("");
+  print_PDO_list();
 
   if (PD_setPDO(1, 5000)) {
     CDC_println("PDO Set 5V");
     CDC_delay(1000);
   } else {
     CDC_println("Fail to set 5V");
-    CDC_wait_commands();
+    return 0;
   }
 
   if (PD_getEPRCapable()) {
@@ -160,48 +136,73 @@ int main(void) {
       print_PDO_list();
       for (uint16_t i = 0; i < 1000; i++) {
         CDC_poll_commands();
-        PD_Loop();
+        if (PD_Loop() == PD_LOOP_HARD_RESET) return 0;
         DLY_ms(1);
       }
       if (PD_setEPRMode(0)) {
         CDC_println("EPR Mode exit");
-      }else {
+      } else {
         CDC_println("Fail to exit EPR Mode!");
-        CDC_wait_commands();
+        return 0;
       }
     } else {
       CDC_println("Fail to set EPR Mode!");
-      CDC_wait_commands();
+      return 0;
     }
   } else {
     CDC_println("EPR Mode is not supported");
-    print_PDO_list();
   }
 
   DLY_ms(5);
   if (PD_setVoltage(TARGET_VOLTAGE)) {
     CDC_printD(TARGET_VOLTAGE);
     CDC_println(" mV Set");
+    return 1;
   } else {
     CDC_printD(TARGET_VOLTAGE);
     CDC_println(" mV Set Failed");
-    CDC_wait_commands();
+    return 0;
   }
+}
 
+// ===================================================================================
+// Main Function
+// ===================================================================================
+int main(void) {
+  PIN_output(PIN_ONOFF);
+  PIN_low(PIN_ONOFF);
+  CDC_init();
   while (1) {
-    CDC_poll_commands();
-    if (PD_Loop()) {
-      PD_setMismatch(0);
-      if (PD_setVoltage(TARGET_VOLTAGE)) {
-        CDC_printD(TARGET_VOLTAGE);
-        CDC_println(" mV Set");
-      } else {
-        DLY_ms(5);
-        PD_setMismatch(1);
-        PD_setVoltage(5000);
+    uint8_t count = 0;
+    while (!PD_connect()) {
+      if (++count > 10) {
+        CDC_print(".");
+        count = 0;
       }
-      print_PDO_list();
+      CDC_delay(100);
     }
-    DLY_ms(1);
+
+    uint8_t configured = configure_source();
+    while (1) {
+      CDC_poll_commands();
+      uint8_t event = PD_Loop();
+      if (event == PD_LOOP_HARD_RESET) {
+        CDC_println("PD Hard Reset; waiting for Source");
+        break;
+      }
+      if (event == PD_LOOP_PDO_UPDATED && configured) {
+        PD_setMismatch(0);
+        if (PD_setVoltage(TARGET_VOLTAGE)) {
+          CDC_printD(TARGET_VOLTAGE);
+          CDC_println(" mV Set");
+        } else {
+          DLY_ms(5);
+          PD_setMismatch(1);
+          PD_setVoltage(5000);
+        }
+        print_PDO_list();
+      }
+      DLY_ms(1);
+    }
   }
 }

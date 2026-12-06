@@ -23,6 +23,8 @@ static FixedSourceCap_t PD_SC_fixed[15]; // Expanded for SPR + EPR
 static PPSSourceCap_t   PD_SC_PPS[7];
 static SPRAVSSourceCap_t   PD_SC_SPR_AVS[7];
 static EPRAVSSourceCap_t   PD_SC_EPR_AVS[7];
+static uint32_t PD_ccNoneSince;
+static volatile uint8_t PD_reconnectRequired;
 
 // Buffers
 static __attribute__ ((aligned(4))) uint8_t PD_TR_buffer[264];  // PD transmit/receive buffer
@@ -46,17 +48,18 @@ void PD_wait_callback(void) __attribute__((weak));
 void PD_wait_callback(void) {
 }
 
-// Negotiate current settings and wait until finished (return 1) or timeout (return 0)
+// Negotiate current settings. Return 0 on timeout or Hard Reset.
 uint8_t PD_negotiate(void) {
+  if(PD_reconnectRequired) return 0;
   uint8_t counter = 255;
   PD_control.LastSetVoltage = 0;
   PD_control.USBPD_READY = 0;
-  while((!PD_control.USBPD_READY) && (--counter)) {
+  while(!PD_control.USBPD_READY && !PD_reconnectRequired && --counter) {
     DLY_ms(5);
     PD_update();
     PD_wait_callback();
   }
-  return(counter > 0);
+  return PD_control.USBPD_READY && !PD_reconnectRequired;
 }
 
 // Get total number of PDOs (fixed and programmable)
@@ -458,6 +461,7 @@ void PD_setMismatch(uint8_t mismatch) {
 
 // Initialize PD registers and states, then connect
 uint8_t PD_connect(void) {
+  NVIC_DisableIRQ(USBPD_IRQn);
   RCC->APB2PCENR |= RCC_AFIOEN | RCC_IOPCEN;
   RCC->AHBPCENR  |= RCC_USBPD;
   GPIOB->CFGHR    = (GPIOB->CFGHR & ~( (uint32_t)0b1111<<(((14)&7)<<2) | (uint32_t)0b1111<<(((15)&7)<<2)))
@@ -476,9 +480,14 @@ uint8_t PD_connect(void) {
   #endif
 
   USBPD->DMA      = (uint32_t)PD_TR_buffer;
+  USBPD->CONTROL  = 0;
   USBPD->CONFIG   = USBPD_IE_RX_ACT | USBPD_IE_RX_RESET | USBPD_IE_TX_END  | USBPD_PD_DMA_EN;
   USBPD->STATUS   = USBPD_BUF_ERR   | USBPD_IF_RX_BIT   | USBPD_IF_RX_BYTE 
                   | USBPD_IF_RX_ACT | USBPD_IF_RX_RESET | USBPD_IF_TX_END;
+  // CONFIG initialization clears CC_SEL. Re-detect orientation on every call,
+  // including retries after a timeout, instead of retaining an old CC_CONNECT.
+  PD_control.CC_State = CC_IDLE;
+  PD_reconnectRequired = 0;
   return PD_negotiate();
 }
 
@@ -510,6 +519,8 @@ void PD_reset(void) {
   PD_control.EPRAVSSourceCap   = PD_SC_EPR_AVS;
   PD_control.CC_State          = CC_IDLE;
   PD_control.CC_LastState      = CC_IDLE;
+  PD_control.WaitTime          = 0;
+  PD_control.SourceMessageID   = 0;
   PD_control.SinkMessageID     = 0;
   PD_control.SinkGoodCRCOver   = 0;
   PD_control.SourceGoodCRCOver = 0;
@@ -552,12 +563,18 @@ static void PD_sendData(uint8_t length, uint16_t sop) {
 static uint8_t PD_checkCC(void) {
   uint8_t ccLine = USBPD_CCNONE;
 
-  USBPD->PORT_CC1 &= ~(USBPD_CC_CE | USBPD_PA_CC_AI);
-  USBPD->PORT_CC1 |= USBPD_CC_CMP_22;
+  // Keep the comparator enabled while receiving BMC. Disabling/re-enabling it
+  // on every loop can corrupt the long Source_Capabilities packet after reset.
+  if((USBPD->PORT_CC1 & USBPD_CC_CE) != USBPD_CC_CMP_22) {
+    USBPD->PORT_CC1 = (USBPD->PORT_CC1 & ~USBPD_CC_CE) | USBPD_CC_CMP_22;
+    DLY_us(2);
+  }
   if(USBPD->PORT_CC1 & USBPD_PA_CC_AI) ccLine = USBPD_CC1;
 
-  USBPD->PORT_CC2 &= ~(USBPD_CC_CE | USBPD_PA_CC_AI);
-  USBPD->PORT_CC2 |= USBPD_CC_CMP_22;
+  if((USBPD->PORT_CC2 & USBPD_CC_CE) != USBPD_CC_CMP_22) {
+    USBPD->PORT_CC2 = (USBPD->PORT_CC2 & ~USBPD_CC_CE) | USBPD_CC_CMP_22;
+    DLY_us(2);
+  }
   if(USBPD->PORT_CC2 & USBPD_PA_CC_AI) ccLine = USBPD_CC2;
 
   return ccLine;
@@ -700,6 +717,11 @@ static void PD_PDO_request(void) {
 }
 
 void PD_process(void) {
+  // A reset must not interrupt a transition and then have its state overwritten
+  // by the rest of that transition. Deliver pending PD events after committing it.
+  uint8_t enableIRQ = NVIC_GetStatusIRQ(USBPD_IRQn);
+  NVIC_DisableIRQ(USBPD_IRQn);
+  if(PD_reconnectRequired) return; // The reset ISR left this IRQ disabled.
   cc_state_t temp = PD_control.CC_State;
   USBPD_MessageHeader_t mh;
   USBPD_ExtendedMessageHeader_t emh;
@@ -708,7 +730,10 @@ void PD_process(void) {
   switch (PD_control.CC_State) {
 
     case CC_IDLE:
-      NVIC_DisableIRQ(USBPD_IRQn);
+      enableIRQ = 0;
+      USBPD->CONTROL = 0;
+      USBPD->STATUS = USBPD_BUF_ERR | USBPD_IF_RX_BIT | USBPD_IF_RX_BYTE |
+                      USBPD_IF_RX_ACT | USBPD_IF_RX_RESET | USBPD_IF_TX_END;
       PD_reset();
       PD_control.CC_State = CC_CHECK_CONNECT;
       break;
@@ -720,16 +745,14 @@ void PD_process(void) {
       if(PD_control.CC_LastState != PD_control.CC_State) {
         PD_RX_mode();
         NVIC_SetPriority(USBPD_IRQn, 0x00);
-        NVIC_EnableIRQ(USBPD_IRQn);
+        enableIRQ = 1;
       }
       break;
 
     case CC_SOURCE_CAP:
       if(PD_control.SinkGoodCRCOver) {
         PD_control.SinkGoodCRCOver = 0;
-        NVIC_DisableIRQ(USBPD_IRQn);
         PD_PDO_analyze();
-        NVIC_EnableIRQ(USBPD_IRQn);
         PD_control.CC_State = CC_SEND_REQUEST;
       }
       break;
@@ -898,15 +921,18 @@ void PD_process(void) {
       break;
   }
   PD_control.CC_LastState = temp;
+  if(enableIRQ) NVIC_EnableIRQ(USBPD_IRQn);
 }
 
-// Update PD, return 1 if PDO is changed
+// Update PD state and report PD_LOOP_* status.
 static uint8_t PD_update(void) {
-  uint8_t status = 0;
+  if(PD_reconnectRequired) return PD_LOOP_HARD_RESET;
 
-  if (!PD_control.USBPD_READY) {
+  // With an external MCU supply, Source power loss does not reboot the Sink.
+  // Monitor CC even while a contract is ready so stale IDs/PDOs are discarded.
+  {
     uint8_t ccLine = PD_checkCC();
-    PD_control.WaitTime++;
+    if(!PD_control.USBPD_READY) PD_control.WaitTime++;
 
     if(PD_control.CC_State == CC_CHECK_CONNECT) {
       if(ccLine == USBPD_CC1) {
@@ -935,8 +961,13 @@ static uint8_t PD_update(void) {
 
     if(PD_control.CC_State > CC_CHECK_CONNECT) {
       if(ccLine == USBPD_CCNONE) {
-        PD_control.CC_NoneTimes++;
-        if(PD_control.CC_NoneTimes > 5) {
+        // Use elapsed time, rather than loop count: a tight PD_Loop must not
+        // interpret brief CC/BMC activity as detach. Also covers timer wrap.
+        if(!PD_control.CC_NoneTimes) {
+          PD_control.CC_NoneTimes = 1;
+          PD_ccNoneSince = STK->CNTL;
+        }
+        if((uint32_t)(STK->CNTL - PD_ccNoneSince) >= 30u * DLY_MS_TIME) {
           PD_control.CC_NoneTimes = 0;
           PD_control.CC_State = CC_IDLE;
           NVIC_DisableIRQ(USBPD_IRQn);
@@ -948,11 +979,12 @@ static uint8_t PD_update(void) {
 
   cc_state_t old_state = PD_control.CC_State;
   PD_process();
+  if(PD_reconnectRequired) return PD_LOOP_HARD_RESET;
   if (old_state == CC_SOURCE_CAP && PD_control.CC_State == CC_SEND_REQUEST) {
-    status = 1; // PDO is changed
+    return PD_LOOP_PDO_UPDATED;
   }
 
-  return status;
+  return PD_LOOP_NONE;
 }
 
 // Send EPR KeepAlive Message (Extended Message, Type 0x13, DataSize 4)
@@ -983,9 +1015,14 @@ uint8_t PD_Loop(void) {
   static uint32_t last_time = 0;
   uint8_t status = PD_update();
 
-  if (status != 0) {
-    return status;
-  } else if (PD_control.EPR_Mode == PD_EPR_MODE_EPR) {
+  if(status != PD_LOOP_NONE) return status;
+
+  // Keep a reset from interrupting a keep-alive transmission setup.
+  uint8_t enableIRQ = NVIC_GetStatusIRQ(USBPD_IRQn);
+  NVIC_DisableIRQ(USBPD_IRQn);
+  if(PD_reconnectRequired) return PD_LOOP_HARD_RESET;
+
+  if (PD_control.EPR_Mode == PD_EPR_MODE_EPR) {
     // EPR KeepAlive Logic (Every 375ms)
     if ((STK->CNTL - last_time) > (375 * DLY_MS_TIME)) {
       last_time = STK->CNTL;
@@ -1007,7 +1044,8 @@ uint8_t PD_Loop(void) {
     last_time = STK->CNTL;
   }
 
-  return status;
+  if(enableIRQ) NVIC_EnableIRQ(USBPD_IRQn);
+  return PD_reconnectRequired ? PD_LOOP_HARD_RESET : PD_LOOP_NONE;
 }
 
 // Analyze received data
@@ -1222,6 +1260,30 @@ static uint8_t PD_logPacket(uint8_t sop, const uint8_t* data, uint16_t length) {
 void USBPD_IRQHandler(void) __attribute__((interrupt));
 void USBPD_IRQHandler(void) {
 
+  // STATUS is W1C. Handle reset before RX/TX completion: read-modify-write
+  // acknowledgements could otherwise clear a simultaneous reset unnoticed.
+  if(USBPD->STATUS & USBPD_IF_RX_RESET) {
+    uint8_t resetType = USBPD->STATUS & USBPD_BMC_AUX;
+    if(resetType == USBPD_BMC_AUX_SOP1_HRST) {
+      NVIC_DisableIRQ(USBPD_IRQn);
+      USBPD->CONTROL = 0; // Abort any old transmission before resetting its state.
+      // Reset local PD hardware as well as protocol state (PD 8.3.3.3.9),
+      // while the externally powered MCU and its USB CDC interface keep running.
+      RCC->AHBRSTR |= RCC_USBPDRST;
+      RCC->AHBRSTR &= ~RCC_USBPDRST;
+      USBPD->STATUS = USBPD_BUF_ERR | USBPD_IF_RX_BIT | USBPD_IF_RX_BYTE |
+                      USBPD_IF_RX_ACT | USBPD_IF_RX_RESET | USBPD_IF_TX_END;
+      PD_reset();
+      // Keep Rd asserted and wait for the application to call PD_connect().
+      PD_reconnectRequired = 1;
+    } else {
+      // Cable Reset concerns SOP'/SOP''; retain the Source/Sink SOP contract.
+      USBPD->STATUS = USBPD_IF_RX_RESET;
+      if(!(USBPD->CONTROL & USBPD_PD_TX_EN)) PD_RX_mode();
+    }
+    return;
+  }
+
   // Receive complete interrupt
   if(USBPD->STATUS & USBPD_IF_RX_ACT) {
     uint8_t status = (USBPD->STATUS & USBPD_BMC_AUX);
@@ -1234,7 +1296,7 @@ void USBPD_IRQHandler(void) {
         PD_RX_analyze();
       }
     }
-    USBPD->STATUS |= USBPD_IF_RX_ACT;
+    USBPD->STATUS = USBPD_IF_RX_ACT;
     // SOP'/SOP'' (and received GoodCRC) have no local GoodCRC TX completion
     // to re-arm reception. Do not interrupt a GoodCRC currently being sent.
     if(!(USBPD->CONTROL & USBPD_PD_TX_EN)) PD_RX_mode();
@@ -1246,13 +1308,7 @@ void USBPD_IRQHandler(void) {
     USBPD->PORT_CC2 &= ~USBPD_CC_LVE;
     PD_RX_mode();
     PD_control.SinkGoodCRCOver = 1;
-    USBPD->STATUS |= USBPD_IF_TX_END;
-  }
-
-  // Reset interrupt
-  if(USBPD->STATUS & USBPD_IF_RX_RESET) {
-    USBPD->STATUS |= USBPD_IF_RX_RESET;
-    PD_reset();
+    USBPD->STATUS = USBPD_IF_TX_END;
   }
 }
 
