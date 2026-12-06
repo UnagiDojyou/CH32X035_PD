@@ -196,6 +196,7 @@ enum {
   PD_LOOP_NONE = 0,
   PD_LOOP_PDO_UPDATED = 1,
   PD_LOOP_HARD_RESET = 2,
+  PD_LOOP_DISCONNECTED = 3,
 };
 
 // Optional callback from PD_negotiate, in main context. Override to service USB.
@@ -204,9 +205,10 @@ void     PD_wait_callback(void);
 uint8_t  PD_connect(void);                      // Initialize PD and connect
 uint8_t  PD_negotiate(void);                    // Negotiate current settings
 
-// Compare the result with PD_LOOP_PDO_UPDATED or PD_LOOP_HARD_RESET explicitly.
-// Hard Reset suspends PD until PD_connect() is called from main context.
-// PD_LOOP_HARD_RESET is returned on every call until then.
+// Compare the result with the PD_LOOP_* values explicitly.
+// Hard Reset and confirmed CC loss suspend PD. PD_Loop() keeps returning
+// PD_LOOP_HARD_RESET or PD_LOOP_DISCONNECTED until PD_connect() is called
+// from main context to wait for the Source and negotiate again.
 uint8_t  PD_Loop(void);
 
 uint8_t  PD_setVoltage(uint16_t voltage);       // Set specified voltage (in millivolts)

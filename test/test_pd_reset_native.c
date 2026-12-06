@@ -143,17 +143,45 @@ static void detach(void) {
   ccVoltage = 0;
   testSTK.CNTL = UINT32_MAX - 10u * DLY_MS_TIME;
   // Calling the main loop quickly must not turn a transient low into detach.
-  for(unsigned i = 0; i < 1000; i++) PD_update();
+  for(unsigned i = 0; i < 1000; i++) assert(PD_Loop() == PD_LOOP_NONE);
   assert(PD_control.USBPD_READY && testPDIRQ);
-  // No CC comparator assertion: Source has gone away despite external MCU power.
-  for(unsigned i = 0; i < 8; i++) {
-    DLY_ms(5);
-    PD_update();
-  }
+  DLY_ms(29);
+  assert(PD_Loop() == PD_LOOP_NONE);
+  DLY_ms(1);
+  assert(PD_Loop() == PD_LOOP_DISCONNECTED);
   assert(!PD_control.USBPD_READY && !PD_control.SourcePDONum);
   assert(!PD_control.SinkMessageID && PD_control.EPR_Mode == PD_EPR_MODE_SPR);
-  assert(PD_control.CC_State == CC_CHECK_CONNECT && !testPDIRQ);
-  puts("PASS external supply: established contract cleared on Source detach, elapsed debounce and timer wrap");
+  assert(PD_control.CC_State == CC_IDLE && !testPDIRQ);
+  assert(PD_Loop() == PD_LOOP_DISCONNECTED);
+
+  ccVoltage = 2;
+  offerContract = 1;
+  for(unsigned i = 0; i < 12; i++) {
+    DLY_ms(5);
+    assert(PD_Loop() == PD_LOOP_DISCONNECTED);
+  }
+  assert(!PD_negotiate());
+  assert(offerContract && !testPDIRQ && !PD_control.USBPD_READY);
+  assert(!(testUSBPD.CONTROL & (USBPD_PD_TX_EN | USBPD_BMC_START)));
+  assert(PD_connect());
+  assert(!offerContract && PD_Loop() == PD_LOOP_NONE);
+  assert((testUSBPD.CONFIG & USBPD_CC_SEL) && PD_control.SinkMessageID == 1);
+  puts("PASS detach: elapsed debounce and timer wrap, explicit PD_connect required after reattachment");
+
+  // PD_negotiate also polls CC. Its caller still gets the event from PD_Loop.
+  ccVoltage = 0;
+  assert(!PD_negotiate());
+  assert(PD_Loop() == PD_LOOP_DISCONNECTED);
+  assert(PD_Loop() == PD_LOOP_DISCONNECTED);
+  assert(!PD_connect()); // Source still absent; main must retry.
+  assert(!testPDIRQ && PD_Loop() == PD_LOOP_NONE);
+  ccVoltage = 1;
+  offerContract = 1;
+  for(unsigned i = 0; i < 12; i++) assert(PD_Loop() == PD_LOOP_NONE);
+  assert(offerContract && !testPDIRQ);
+  assert(PD_connect());
+  assert(PD_control.USBPD_READY && !offerContract);
+  puts("PASS detach during blocking negotiation: main retries PD_connect while the Source is absent");
 }
 
 static void pending_reset(void) {
@@ -176,14 +204,15 @@ static void pending_reset(void) {
 static void reconnect(void) {
   for(unsigned port = 1; port <= 2; port++) {
     ccVoltage = port;
-    // No Source_Capabilities are injected: negotiation times out, but reception
-    // must be armed on the newly detected line, with all old contract state gone.
+    // No Source_Capabilities are injected. Each call detects the new line and
+    // leaves PD idle when it times out, with all old contract state gone.
     assert(!PD_connect());
-    assert(PD_control.CC_State == CC_CONNECT && testPDIRQ);
+    assert(PD_control.CC_State == CC_IDLE && !testPDIRQ);
     assert((testUSBPD.CONFIG & USBPD_CC_SEL) == (port == 2 ? USBPD_CC_SEL : 0));
     assert(!PD_control.SinkMessageID && !PD_control.SourcePDONum);
     assert(PD_control.EPR_Mode == PD_EPR_MODE_SPR);
-    assert(testUSBPD.CONTROL & USBPD_BMC_START);
+    assert(!(testUSBPD.CONTROL & USBPD_BMC_START));
+    assert(PD_Loop() == PD_LOOP_NONE);
   }
   puts("PASS PD_connect retry: re-detect CC1/CC2 orientation and discard old contract/IDs");
 }

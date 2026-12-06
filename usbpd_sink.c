@@ -24,7 +24,7 @@ static PPSSourceCap_t   PD_SC_PPS[7];
 static SPRAVSSourceCap_t   PD_SC_SPR_AVS[7];
 static EPRAVSSourceCap_t   PD_SC_EPR_AVS[7];
 static uint32_t PD_ccNoneSince;
-static volatile uint8_t PD_reconnectRequired;
+static volatile uint8_t PD_reconnectEvent;
 
 // Buffers
 static __attribute__ ((aligned(4))) uint8_t PD_TR_buffer[264];  // PD transmit/receive buffer
@@ -38,6 +38,7 @@ static __attribute__ ((aligned(4))) uint8_t PD_SC_buffer[64];  // PD Source Cap 
 // Internal helpers
 static uint8_t PD_checkCC(void);
 static uint8_t PD_update(void);
+static void PD_reset(void);
 static void PD_PDO_request(void);
 static void PD_sendData(uint8_t length, uint16_t sop);
 static uint8_t PD_requestSPRContractForEPRExit(void);
@@ -48,18 +49,22 @@ void PD_wait_callback(void) __attribute__((weak));
 void PD_wait_callback(void) {
 }
 
-// Negotiate current settings. Return 0 on timeout or Hard Reset.
-uint8_t PD_negotiate(void) {
-  if(PD_reconnectRequired) return 0;
+static uint8_t PD_wait_for_contract(void) {
   uint8_t counter = 255;
-  PD_control.LastSetVoltage = 0;
-  PD_control.USBPD_READY = 0;
-  while(!PD_control.USBPD_READY && !PD_reconnectRequired && --counter) {
+  while(!PD_control.USBPD_READY && !PD_reconnectEvent && --counter) {
     DLY_ms(5);
     PD_update();
     PD_wait_callback();
   }
-  return PD_control.USBPD_READY && !PD_reconnectRequired;
+  return PD_control.USBPD_READY && !PD_reconnectEvent;
+}
+
+// Negotiate current settings. Return 0 on timeout, Hard Reset, or disconnect.
+uint8_t PD_negotiate(void) {
+  if(PD_reconnectEvent || PD_control.CC_State == CC_IDLE) return 0;
+  PD_control.LastSetVoltage = 0;
+  PD_control.USBPD_READY = 0;
+  return PD_wait_for_contract();
 }
 
 // Get total number of PDOs (fixed and programmable)
@@ -486,9 +491,16 @@ uint8_t PD_connect(void) {
                   | USBPD_IF_RX_ACT | USBPD_IF_RX_RESET | USBPD_IF_TX_END;
   // CONFIG initialization clears CC_SEL. Re-detect orientation on every call,
   // including retries after a timeout, instead of retaining an old CC_CONNECT.
-  PD_control.CC_State = CC_IDLE;
-  PD_reconnectRequired = 0;
-  return PD_negotiate();
+  PD_reset();
+  PD_control.CC_State = CC_CHECK_CONNECT;
+  PD_reconnectEvent = PD_LOOP_NONE;
+  if(PD_wait_for_contract()) return 1;
+
+  // Finish each failed attempt here. Only another PD_connect() can retry it.
+  NVIC_DisableIRQ(USBPD_IRQn);
+  USBPD->CONTROL = 0;
+  PD_reset();
+  return 0;
 }
 
 // ===================================================================================
@@ -502,7 +514,7 @@ void PD_RX_mode(void) {
 }
 
 // Reset PD
-void PD_reset(void) {
+static void PD_reset(void) {
   USBPD->PORT_CC1 = USBPD_CC_CMP_66 | USBPD_CC_PD;
   USBPD->PORT_CC2 = USBPD_CC_CMP_66 | USBPD_CC_PD;
   PD_control.CC1_ConnectTimes  = 0;
@@ -721,22 +733,13 @@ void PD_process(void) {
   // by the rest of that transition. Deliver pending PD events after committing it.
   uint8_t enableIRQ = NVIC_GetStatusIRQ(USBPD_IRQn);
   NVIC_DisableIRQ(USBPD_IRQn);
-  if(PD_reconnectRequired) return; // The reset ISR left this IRQ disabled.
+  if(PD_reconnectEvent) return; // Leave the USBPD IRQ disabled until PD_connect().
   cc_state_t temp = PD_control.CC_State;
   USBPD_MessageHeader_t mh;
   USBPD_ExtendedMessageHeader_t emh;
   USBPD_ExtendedControlDataBlock_t ecdb;
 
   switch (PD_control.CC_State) {
-
-    case CC_IDLE:
-      enableIRQ = 0;
-      USBPD->CONTROL = 0;
-      USBPD->STATUS = USBPD_BUF_ERR | USBPD_IF_RX_BIT | USBPD_IF_RX_BYTE |
-                      USBPD_IF_RX_ACT | USBPD_IF_RX_RESET | USBPD_IF_TX_END;
-      PD_reset();
-      PD_control.CC_State = CC_CHECK_CONNECT;
-      break;
 
     case CC_CHECK_CONNECT:
       break;
@@ -926,7 +929,7 @@ void PD_process(void) {
 
 // Update PD state and report PD_LOOP_* status.
 static uint8_t PD_update(void) {
-  if(PD_reconnectRequired) return PD_LOOP_HARD_RESET;
+  if(PD_reconnectEvent) return PD_reconnectEvent;
 
   // With an external MCU supply, Source power loss does not reboot the Sink.
   // Monitor CC even while a contract is ready so stale IDs/PDOs are discarded.
@@ -968,9 +971,12 @@ static uint8_t PD_update(void) {
           PD_ccNoneSince = STK->CNTL;
         }
         if((uint32_t)(STK->CNTL - PD_ccNoneSince) >= 30u * DLY_MS_TIME) {
-          PD_control.CC_NoneTimes = 0;
-          PD_control.CC_State = CC_IDLE;
           NVIC_DisableIRQ(USBPD_IRQn);
+          if(PD_reconnectEvent) return PD_reconnectEvent;
+          USBPD->CONTROL = 0;
+          PD_reset();
+          PD_reconnectEvent = PD_LOOP_DISCONNECTED;
+          return PD_LOOP_DISCONNECTED;
         }
       } 
       else PD_control.CC_NoneTimes = 0;    
@@ -979,7 +985,7 @@ static uint8_t PD_update(void) {
 
   cc_state_t old_state = PD_control.CC_State;
   PD_process();
-  if(PD_reconnectRequired) return PD_LOOP_HARD_RESET;
+  if(PD_reconnectEvent) return PD_reconnectEvent;
   if (old_state == CC_SOURCE_CAP && PD_control.CC_State == CC_SEND_REQUEST) {
     return PD_LOOP_PDO_UPDATED;
   }
@@ -1013,6 +1019,8 @@ void PD_sendEPRKeepAlive(void) {
 // Main Loop function, handles Update and PPS/EPR Keep-Alive
 uint8_t PD_Loop(void) {
   static uint32_t last_time = 0;
+  if(PD_reconnectEvent) return PD_reconnectEvent;
+  if(PD_control.CC_State == CC_IDLE) return PD_LOOP_NONE;
   uint8_t status = PD_update();
 
   if(status != PD_LOOP_NONE) return status;
@@ -1020,7 +1028,7 @@ uint8_t PD_Loop(void) {
   // Keep a reset from interrupting a keep-alive transmission setup.
   uint8_t enableIRQ = NVIC_GetStatusIRQ(USBPD_IRQn);
   NVIC_DisableIRQ(USBPD_IRQn);
-  if(PD_reconnectRequired) return PD_LOOP_HARD_RESET;
+  if(PD_reconnectEvent) return PD_reconnectEvent;
 
   if (PD_control.EPR_Mode == PD_EPR_MODE_EPR) {
     // EPR KeepAlive Logic (Every 375ms)
@@ -1045,7 +1053,7 @@ uint8_t PD_Loop(void) {
   }
 
   if(enableIRQ) NVIC_EnableIRQ(USBPD_IRQn);
-  return PD_reconnectRequired ? PD_LOOP_HARD_RESET : PD_LOOP_NONE;
+  return PD_reconnectEvent;
 }
 
 // Analyze received data
@@ -1275,7 +1283,7 @@ void USBPD_IRQHandler(void) {
                       USBPD_IF_RX_ACT | USBPD_IF_RX_RESET | USBPD_IF_TX_END;
       PD_reset();
       // Keep Rd asserted and wait for the application to call PD_connect().
-      PD_reconnectRequired = 1;
+      PD_reconnectEvent = PD_LOOP_HARD_RESET;
     } else {
       // Cable Reset concerns SOP'/SOP''; retain the Source/Sink SOP contract.
       USBPD->STATUS = USBPD_IF_RX_RESET;

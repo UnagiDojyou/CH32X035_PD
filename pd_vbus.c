@@ -136,7 +136,8 @@ static uint8_t configure_source(void) {
       print_PDO_list();
       for (uint16_t i = 0; i < 1000; i++) {
         CDC_poll_commands();
-        if (PD_Loop() == PD_LOOP_HARD_RESET) return 0;
+        uint8_t event = PD_Loop();
+        if (event == PD_LOOP_HARD_RESET || event == PD_LOOP_DISCONNECTED) return 0;
         DLY_ms(1);
       }
       if (PD_setEPRMode(0)) {
@@ -188,6 +189,10 @@ int main(void) {
       uint8_t event = PD_Loop();
       if (event == PD_LOOP_HARD_RESET) {
         CDC_println("PD Hard Reset; waiting for Source");
+        break;
+      }
+      if (event == PD_LOOP_DISCONNECTED) {
+        CDC_println("PD disconnected; waiting for Source");
         break;
       }
       if (event == PD_LOOP_PDO_UPDATED && configured) {
